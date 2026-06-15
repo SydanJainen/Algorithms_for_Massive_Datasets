@@ -1,0 +1,248 @@
+\documentclass[10pt,a4paper,twocolumn]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{hyperref}
+
+\title{PageRank on the New York Times 2020 comments\\  \large Algorithms for massive datasets}
+\author{Andrea Chinello, student ID 985824}
+
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+
+This project aims to implement PageRank from scratch with Spark and to apply it to a real dataset. I implement the classic version seen in the course and I add a variant that handles the nodes without outgoing edges, by redistributing their importance over the whole network.
+
+The data I use is the New York Times articles and comments of 2020, and I rank the users who wrote the comments.
+When a user writes a comment, other users can reply to it. I read a reply as a small sign of attention: if user A replies to a comment of user B, then A is paying attention to B. So a user is important when many people reply to him, and even more when important people reply to him. This is what PageRank measures, so the algorithm fits very well the problem.
+
+In this report, I'll cover:
+\begin{itemize}
+    \item the graph structure (Section 2);
+    \item the description of the dataset (Section 3);
+    \item building the graph and pre-processing the data (Section 4);
+    \item the PageRank algorithm and the variant that handles nodes without outgoing edges (Section 5);
+    \item the scaling with increasing data volume (Section 6);
+    \item the experiments (Section 7);
+    \item the results (Section 8).
+\end{itemize}
+All the code is contained in the Jupyter notebook in the GitHub repo.
+
+\section{Graph structure}
+
+I describe the data as a directed graph with the following characteristics:
+\begin{itemize}
+    \item Users are the nodes. Each node is a user who wrote at least one comment, identified by a numeric userID and shown with a display name.
+    \item There is an edge from user A to user B every time A replies to a comment written by B.
+\end{itemize}
+
+
+\section{Dataset}
+
+I use the dataset \emph{New York Times Articles \& Comments (2020)}, published on Kaggle (accessed in May--June 2026). The dataset has one file with the articles and ten \texttt{csv} part files with the comments. For this project I only use the comments, because the graph is built from replies between users. I do not use the article texts.
+
+The comments file is about 2.9 GB. From each comment I only keep five columns:
+\begin{itemize}
+    \item \texttt{commentID};
+    \item \texttt{parentID} id of the comment it replies to, empty if it is not a reply;
+    \item \texttt{userID};
+    \item \texttt{userDisplayName};
+    \item \texttt{articleID}.
+\end{itemize}
+ After loading I get the
+numbers in Table~\ref{tab:data}.
+
+\begin{table}[ht]
+  \centering
+  \begin{tabular}{lr}
+    \toprule
+    quantity & value \\
+    \midrule
+    total comments    & 4 986 461 \\
+    replies           & 2 160 907 (43.3\%) \\
+    distinct users    & 403 025 \\
+    distinct articles & 16 787 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Informations of the comments dataset.}
+  \label{tab:data}
+\end{table}
+
+
+\section{Data organization and pre-processing}
+
+I load the comments with Spark as a DataFrame. Spark reads the ten part files in parallel. The comment texts contain newlines and quotation marks, so I set the options \texttt{multiLine} and \texttt{escape}, otherwise Spark would break a single comment into many rows.
+
+\paragraph{Building the reply graph.} Each comment row already tells me its author and, if it is a reply, the id of the parent comment. To turn a reply into an edge I need the author of that parent comment. So I perform a join: I took the replies on one side and the table (\texttt{commentID}, author) on the other side, and I join them on \texttt{parentID = commentID}. The result is, for every reply, the pair (author of the reply, author of the parent), which is the edge $A \to B$.
+
+I made three modelling choices:
+
+\begin{itemize}
+  \item Removing self-loops. If a user replies to his own comment it is not a
+    sign of attention to someone else, so I drop the edges where source and
+    destination are the same user.
+  \item The graph is unweighted. If A replies to B many times I still keep one
+    single edge. In this way the probability of leaving a node is split in equal
+    parts over its out neighbours, like the transition matrix seen in the
+    course.
+  \item Replies to a parent comment that is not in the data, for example a
+    deleted comment, cannot be resolved. The join drops them by itself.
+\end{itemize}
+
+On the sampled data these choices are easy to quantify: the join produces 106 393 raw reply edges, removing self-loops drops 1 333 of them, and collapsing repeated replies into single edges removes another 3 304, leaving
+101 756 edges.
+
+\paragraph{Subsampling.} The notebook has a flag \texttt{SAMPLE}. When it is \texttt{True} I keep only a fraction of the articles (5\% by default) so the run time on Colab stays reasonable; when it is \texttt{False} the same code runs on the whole dataset. I sample whole articles and keep all their comments, I do not sample single comments at random. The reason is that a reply only becomes an edge if its parent comment is also in the sample. If I sampled single comments I would cut most reply chains and lose almost all the edges. Sampling whole articles keeps the conversations intact. With 5\% of the articles (seed 16) the graph has 101 756 edges and 43 204 nodes.
+
+\section{Algorithm and implementation}
+
+\paragraph{Theory.} PageRank gives an importance to every node of a directed graph. The intuition is the random surfer: a walker moves on the graph and at each step it follows a random outgoing edge. After many steps, the time it spends on a node is the importance of that node. So a node is important when it is pointed to by other important nodes.
+
+\paragraph{Transition matrix.} The walk is described by the transition matrix
+$M$, of size $N \times N$, with
+\[
+  m_{ij} =
+  \begin{cases}
+    1/\deg^{+}(j) & \text{if there is an edge } j \to i,\\
+    0 & \text{otherwise,}
+  \end{cases}
+\]
+where $\deg^{+}(j)$ is the out-degree of $j$. Column $j$ says how the importance of $j$ is split, in equal parts, among the nodes it points to, so every column sums to one (if there are no dead ends). The importance vector $r$ is the one that does not change anymore under the walk, that is $r = M r$.
+
+\paragraph{The two formulas.} On a real graph the rule $r = M r$ is not enough:
+a group of nodes that only point to each other (a spider trap) would absorb all the importance. The standard fix is teleportation: with probability $\beta$ the surfer follows a link, with probability $1-\beta$ it jumps to a random node. This gives the classic PageRank update
+\begin{equation}
+  r^{(t+1)} = \beta\, M r^{(t)} + \frac{1-\beta}{N},
+  \label{eq:classic}
+\end{equation}
+where $\beta$ is the damping factor (default is $0.85$).
+
+Equation (\ref{eq:classic}) still loses mass on the dead ends, the nodes without outgoing edges (in my graph, the users who never reply). Their column of $M$ is all zeros, so the importance that reaches them disappears and $r$ stops summing to one. I take the importance $d^{(t)}$ that sits on the dead ends at step $t$ and I spread it again over all the nodes. My update is \begin{equation}
+  r^{(t+1)} = \beta\, M r^{(t)} +
+  \left( \beta\,\frac{d^{(t)}}{N} + \frac{1-\beta}{N} \right).
+  \label{eq:mine}
+\end{equation}
+With no dead ends $d^{(t)} = 0$ and (\ref{eq:mine}) goes back to (\ref{eq:classic}). In my graph 26.3\% of the nodes are dead ends, so the effect is not small: I run both versions in the notebook, and the classic one sums to
+only about $0.41$, while mine sums to one.
+
+\paragraph{Sparse matrix.} $M$ has $N \times N$ entries but almost all are zero,
+because each user replies to few others. So I never build the complete {M}: I keep only the entries {!=} 0 as a list of triples $(i, j, m_{ij})$, one per edge, in an RDD. To work with vectors I map each \texttt{userID} to an integer index from $0$ to $N-1$. The index, the out-degrees and the rank vector are $O(N)$ and kept in memory; the edges, which grow with the data, stay distributed.
+
+\paragraph{The product in MapReduce.} The cost of (\ref{eq:mine}) is the product
+$M r^{(t)}$. I compute it in MapReduce, as seen in the course:
+\begin{itemize}
+  \item \textbf{organize}: $M$ is the RDD of tuples $(i, (j, m_{ij}))$; $r$ is
+    small, so I broadcast it to every worker;
+  \item \textbf{map}: each tuple $(i, (j, m_{ij}))$ emits $(i,\; m_{ij}\, r_j)$,
+    the contribution that $j$ sends to $i$;
+  \item \textbf{combine}: the contributions with the same destination $i$ are
+    summed locally first, to send less data;
+  \item \textbf{shuffle}: the pairs are grouped by key $i$ across the workers;
+  \item \textbf{reduce}: for each $i$ I sum the contributions and obtain
+    $(M r)_i$.
+\end{itemize}
+In Spark the last three steps are a single \texttt{reduceByKey}, which already  does the local combine, the shuffle and the sum. The teleport term and the dead-end term are then added in memory, where $r$ lives.
+
+\paragraph{Convergence.} To measure the change between two steps I use the
+squared Euclidean distance, and I stop when
+($\lVert r^{(t+1)} - r^{(t)} \rVert)^2 < \varepsilon$. I set a small threshold
+$\varepsilon$ and a safety limit of 100 iterations.
+
+\paragraph{Validation.} To verify that the implementation is correct I compare it
+with NetworkX. I run \texttt{pagerank} function on a small subgraph (0.5\% of the articles, 6 355 nodes and 8 371 edges) and I run \texttt{networkx.pagerank} on the same edges with the same $\beta$. I compare
+the dead-end version, because NetworkX also redistributes the dangling mass, so the two use the same convention. The two methods return the same ten top users.
+
+\section{Scalability}
+
+The cost of one iteration is one map and one reduce over the edge triples, so it should grow about linearly with the number of edges. To check this I rebuild the
+graph on growing fractions of the dataset and, over a run of ten iterations, I measure both the mean and the median time per iteration (Table~\ref{tab:scalability}
+and Figure~\ref{fig:scalability}). I report the median too because I saw that sometimes there are spikes in the times; here the mean stays only a
+little above the median, so the runs are clean. Both grow with the number of edges, which agrees with the expectation.
+
+\begin{table}[ht]
+  \centering
+  \begin{tabular}{rrrr}
+    \toprule
+    fraction & edges & mean (s) & median (s) \\
+    \midrule
+    0.10 & 203 071 & 1.40 & 1.30 \\
+    0.20 & 418 164 & 2.25 & 2.02 \\
+    0.30 & 616 155 & 2.66 & 2.43 \\
+    0.40 & 817 625 & 3.11 & 2.68 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Mean and median time per PageRank iteration on growing dataset
+  fractions (ten iterations each).}
+  \label{tab:scalability}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=.9\linewidth]{scalability.png}
+  \caption{Mean and median time per iteration as a function of the number of
+  edges.}
+  \label{fig:scalability}
+\end{figure}
+
+The same design extends to much larger graphs. The rank vector lives in memory, so for a very large $N$ I would keep it in an RDD keyed by node and replace the broadcast with a join between the edges and the rank RDD. The map and reduce steps would stay the same. This was not needed for the dataset of this project.
+
+It is also worth saying that the subsampling only changes the constants. The code path is exactly the same for the full dataset (\texttt{SAMPLE = False}); the sample only makes the graph smaller. With the 5\% sample the from-scratch PageRank converges in 23 iterations, in a few minutes on Colab. The validation against NetworkX is heavier than the algorithm itself, because it runs the power iteration as many small Spark jobs; this is a one-off check and does not reflect the per-iteration cost (Table~\ref{tab:scalability}).
+
+\section{Experiments}
+
+I ran the experiments with $\beta = 0.85$, a small $\varepsilon$, the 5\% article sample and seed 16. On this graph PageRank converges in 23 iterations. I looked at four things.
+
+\paragraph{Top users.} I extracted the 20 users with the highest PageRank. The first ones are \emph{Eugene}, \emph{KMW} and \emph{Socrates}. Two users in the top 20, \emph{Nicholas Kristof} and \emph{Gail Collins}, are real New York Times commentator.
+
+\paragraph{PageRank against in-degree.} A simple way to rank users is to count how many replies they receive (the in-degree). PageRank is more than a count, because it also looks at \emph{who} sends the replies. To see the difference I compared the top 20 by PageRank with the top 20 by in-degree. The overlap is 13 out of 20, so the two measures agree on most of the heavy hitters but not on all of them.
+
+\paragraph{Convergence.} I plotted the Euclidean distance between two successive rank vectors at each iteration (Figure~\ref{fig:convergence}). On the log scale the curve is almost a straight line that goes down, which is the behaviour we expect from the power iteration.
+
+\paragraph{Sensitivity to $\beta$.} I recomputed PageRank for $\beta \in \{0.7, 0.85, 0.95\}$ and I looked at how much the top 10 changes. Between $\beta = 0.85$ and $\beta = 0.95$ the overlap of the top 10 is 9 out of
+10, while between $\beta = 0.85$ and $\beta = 0.7$ it is 7 out of 10. So moving $\beta$ down to $0.7$ changes the top 10 a little more than moving it up to $0.95$.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=.9\linewidth]{convergence.png}
+  \caption{Euclidean distance between successive rank vectors per iteration.}
+  \label{fig:convergence}
+\end{figure}
+
+\section{Results and discussion}
+
+The ranking looks reasonable. The top users are people who receive many replies in long discussions, and the presence of real NYT columnists like Kristof and Collins among the top 20 shows the ranking makes sense.
+
+The comparison with the in-degree is the most interesting result. The overlap of 13 out of 20 means that PageRank and a plain reply count mostly agree, but PageRank also moves some users up or down because it weighs who is replying and not only how many replies arrive. This is the property that makes PageRank more than a simple counter.
+
+The convergence is fast, about 23 iterations, and the ranking depends on $\beta$ as the theory says: changing $\beta$ moves the weight of the teleport term and reshuffles the top of the list. On my graph the move down to
+$\beta = 0.7$ changes the top 10 a little more (7 out of 10) than the move up to $\beta = 0.95$ (9 out of 10). The value $\beta = 0.85$ is the usual compromise and I kept it.
+
+The validation against NetworkX, where the two methods return the same ten top users (with only small swaps between users of almost equal rank), makes me confident that the implementation is correct.
+
+Overall, the reply graph gives a sensible ranking of the most central users in the NYT 2020 discussions.
+
+\section*{Declaration}
+I declare that this material, which I now submit for assessment, is entirely my own work and has not been taken from the work of others, save and to the extent that such work has been cited and acknowledged within the text of my work. I understand that plagiarism, collusion, and copying are grave and serious offences in the university and accept the penalties that would be imposed should I engage in plagiarism, collusion or copying. This assignment, or any part of it, has not been previously submitted by me or any other person for assessment on this or any other course of study. No generative AI tool has been used to write the code or the report content.
+
+
+
+\begin{thebibliography}{9}
+\bibitem{mmds}
+  J.~Leskovec, A.~Rajaraman, and J.~D.~Ullman,
+  \emph{Mining of Massive Datasets}, 3rd ed.,
+  Cambridge University Press, 2020.
+  \url{http://www.mmds.org/}
+\bibitem{dataset}
+  B.~Awad, \emph{New York Times Articles \& Comments (2020)}, Kaggle,
+  \url{https://www.kaggle.com/datasets/benjaminawd/new-york-times-articles-comments-2020}.
+\end{thebibliography}
+
+\end{document}
